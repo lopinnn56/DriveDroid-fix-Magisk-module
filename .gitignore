@@ -1,0 +1,15 @@
+# Build output
+build/
+*.zip
+!tests/fixtures/*.zip
+
+# Editor / OS noise
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/
+
+# Local scratch
+/tmp/
+*.log

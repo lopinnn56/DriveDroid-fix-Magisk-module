@@ -1,0 +1,38 @@
+# DriveDroid fix — user configuration
+#
+# This file lives in /data/adb/fixdd/config.sh and is NOT overwritten by module
+# updates. Uncomment and edit a line to change the default, then reboot (or
+# restart the module) for it to take effect.
+#
+# Every value below is the built-in default.
+
+# Seconds between DriveDroid process checks. Lower = faster reaction,
+# higher = less wakeups. Fractional values like 0.5 are allowed.
+#POLL_INTERVAL=1
+
+# While DriveDroid is closed, how many poll ticks pass between configfs rescans.
+#IDLE_SCAN_EVERY=15
+
+# Process pattern used to detect DriveDroid (matched with pgrep -f).
+#APP_PATTERN='softwarebakery.drivedroid'
+
+# Log verbosity written to /data/adb/fixdd/fixdd.log
+#   0 = errors only, 1 = state changes, 2 = verbose
+#LOG_LEVEL=1
+
+# Restore the USB configuration that was active before DriveDroid took over.
+# Set to 0 only if the restore misbehaves on your device.
+#AUTO_RESTORE=1
+
+# Bind the gadget to a UDC controller when it comes up unbound.
+#BIND_UDC=1
+
+# Last-resort sys.usb.config used to rebuild the gadget when the config
+# directory is empty. Set to "" to disable the fallback entirely.
+#FALLBACK_CONFIG=cdrom
+
+# Mirror the current state into the description shown in the Magisk app.
+#UPDATE_DESCRIPTION=1
+
+# Rotate fixdd.log once it exceeds this many bytes.
+#MAX_LOG_BYTES=262144

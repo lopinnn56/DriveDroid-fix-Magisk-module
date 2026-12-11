@@ -1,111 +1,525 @@
-#!/bin/sh
+#!/system/bin/sh
+#
+# DriveDroid fix — Magisk late_start service script
+#
+# Original idea:  mmtrt          (https://gist.github.com/mmtrt)
+# Improved by:    Danil Vyazikov (https://github.com/overzero-git)
+#                 barsikus007    (https://gist.github.com/barsikus007)
+# Rewritten:      lopinnn56
+#
+# Published under GPLv3.
+#
+# WHY THIS EXISTS
+#   DriveDroid needs the USB gadget function "mass_storage" linked into the active
+#   USB configuration. Recent Android releases only build MTP/ADB there, so the
+#   app silently fails to expose an image. This service watches the DriveDroid
+#   process, links mass_storage while the app is alive, unlinks it afterwards and
+#   puts the previous USB configuration back.
+#
+# WHAT CHANGED IN THIS REWRITE
+#   * The gadget directory, configuration directory and link prefix are discovered
+#     at runtime instead of being hardcoded to /config/usb_gadget/g1/configs/b.1/f1.
+#   * The previous USB setup is snapshotted once per session and replayed instead
+#     of being deleted and replaced by a hardcoded "f1 -> ffs.mtp".
+#   * The other functions (MTP, ADB, ...) are never removed while attaching: the
+#     gadget is simply rebound so the new function becomes visible.
+#   * If the framework has meanwhile built a valid configuration of its own, it is
+#     left alone instead of being overwritten with a stale snapshot.
+#   * Failures are logged to /data/adb/fixdd/fixdd.log instead of being silent.
+#   * The steady-state loop does not spawn helper processes on every tick.
+#
+# PATH OVERRIDES (used by the test suite, leave unset on a device):
+#   GADGET_ROOT  default /config/usb_gadget
+#   UDC_CLASS    default /sys/class/udc
+#   STATE_DIR    default /data/adb/fixdd
+#   MAX_TICKS    default 0 = run forever
+#
 
-# Developed by mmtrt (https://gist.github.com/mmtrt)
-# Improoved by Danil Vyazikov (https://github.com/overzero-git/) and barsikus007 (https://gist.github.com/barsikus007/)
-# Published under GPLv3
-
-
-# run while loop for boot_completed status & sleep 10 needed for magisk service.d
-while [ "$(getprop sys.boot_completed | tr -d '\r')" != "1" ]; do sleep 1; done
-sleep 10
-
-get_fn_type() {
-  # get currently active function name
-  if ls /config/usb_gadget/g1/configs/b.1/function* > /dev/null 2>&1
-  then
-    echo "function"
-  else
-    echo "f"
-  fi
-}
-
-fn_type=$(get_fn_type)
-
-get_chkfn() {
-  # get currently active function name
-  ls -al /config/usb_gadget/g1/configs/b.1/ | grep -Eo "$fn_type[0-9]+[[:space:]].*" | awk '{print $3}' | cut -d/ -f8
-}
-
-get_last_fn() {
-  # get currently free function number
-  num=$(ls -al /config/usb_gadget/g1/configs/b.1/ | grep -Eo "$fn_type[0-9]+[[:space:]]" | tail -1 | cut -dn -f 3)
-  echo "$fn_type"$((num+1))
-}
-
-is_mass_storage_present() {
-  # returns 1 if mass_storage.0 is present
-  ls -al /config/usb_gadget/g1/configs/b.1/ | grep -Eo "mass_storage.0" | wc -l
-}
-
-get_mass_storage_path() {
-  # get path to mass_storage.0
-  ls -al /config/usb_gadget/g1/configs/b.1/ | grep -Eo "$fn_type[0-9]+[[:space:]].*mass_storage.0" | cut -d' ' -f1
-}
-
-#this options for some devices uses mass_storage.usb0 instead mass_storage.0 (some Samsung devices for example)
-is_mass_storage_usb0_present() {
-  # returns 1 if mass_storage.usb0 is present
-  ls -al /config/usb_gadget/g1/configs/b.1/ | grep -Eo "mass_storage.usb0" | wc -l
-}
-
-get_mass_storage_usb0_path() {
-  # get path to mass_storage.usb0
-  ls -al /config/usb_gadget/g1/configs/b.1/ | grep -Eo "$fn_type[0-9]+[[:space:]].*mass_storage.usb0" | cut -d' ' -f1
-}
-
-# save currently active function name
-if [ "$fn_type" = "f" ]; then
-  get_chkfn > /data/adb/.fixdd
+if [ -z "${MODDIR:-}" ]; then
+  MODDIR=${0%/*}
+  [ -d "$MODDIR" ] || MODDIR=/data/adb/modules/fixdd
 fi
 
-# loop
-# run every 0.5 seconds
-while true
-do
-  # check the app is active
-  chkapp="$(pgrep -f drivedroid | wc -l)"
-  
-  # check if mass_storage.0 is active function
-  mass_storage_active=$(is_mass_storage_present)
-  if [ "$chkapp" -eq "1" ] && [ "$mass_storage_active" -eq "0" ]; then
-    # add mass_storage.0 to currently active functions
-    if [ "$fn_type" = "f" ]; then
-      setprop sys.usb.config cdrom
-      setprop sys.usb.configfs 1
-      rm /config/usb_gadget/g1/configs/b.1/f*
-    fi
+GADGET_ROOT=${GADGET_ROOT:-/config/usb_gadget}
+UDC_CLASS=${UDC_CLASS:-/sys/class/udc}
+STATE_DIR=${STATE_DIR:-/data/adb/fixdd}
 
-    mkdir -p /config/usb_gadget/g1/functions/mass_storage.0/lun.0/
-    ln -s /config/usb_gadget/g1/functions/mass_storage.0 "/config/usb_gadget/g1/configs/b.1/$(get_last_fn)"
+LOG_FILE="$STATE_DIR/fixdd.log"
+SNAP_FILE="$STATE_DIR/snapshot.conf"
+LINKS_FILE="$STATE_DIR/links"
+OUR_LINK_FILE="$STATE_DIR/our_link"
 
-    if [ "$fn_type" = "f" ]; then
-      getprop sys.usb.controller > /config/usb_gadget/g1/UDC
-      setprop sys.usb.state cdrom
+# ------------------------------------------------------------------ user config
+# Override any of these in /data/adb/fixdd/config.sh (survives module updates).
+POLL_INTERVAL=${POLL_INTERVAL:-1}      # seconds between app-state checks
+BOOT_SETTLE=${BOOT_SETTLE:-5}          # seconds to wait after boot_completed
+IDLE_SCAN_EVERY=${IDLE_SCAN_EVERY:-15} # ticks between rescans while the app is closed
+APP_PATTERN=${APP_PATTERN:-softwarebakery.drivedroid}  # matched against the cmdline
+LOG_LEVEL=${LOG_LEVEL:-1}              # 0 = errors, 1 = state changes, 2 = verbose
+AUTO_RESTORE=${AUTO_RESTORE:-1}        # restore the previous USB setup on app exit
+REBIND_ON_ATTACH=${REBIND_ON_ATTACH:-1} # rebind the UDC so the new function shows up
+BIND_UDC=${BIND_UDC:-1}                # bind the gadget to a UDC if it came up unbound
+FALLBACK_CONFIG=${FALLBACK_CONFIG-cdrom} # last-resort sys.usb.config ("" = off)
+UPDATE_DESCRIPTION=${UPDATE_DESCRIPTION:-1} # mirror state into the Magisk module list
+MAX_LOG_BYTES=${MAX_LOG_BYTES:-262144} # rotate the log once it grows past this size
+MAX_TICKS=${MAX_TICKS:-0}              # 0 = run forever (tests use a small number)
+
+# shellcheck source=/dev/null
+[ -f "$STATE_DIR/config.sh" ] && . "$STATE_DIR/config.sh"
+
+# ------------------------------------------------------------------------ utils
+
+log() {
+  _log_lvl=$1
+  shift
+  [ "$_log_lvl" -le "$LOG_LEVEL" ] 2>/dev/null || return 0
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG_FILE" 2>/dev/null
+}
+
+rotate_log() {
+  [ -f "$LOG_FILE" ] || return 0
+  _size=$(wc -c <"$LOG_FILE" 2>/dev/null)
+  case $_size in '' | *[!0-9]*) _size=0 ;; esac
+  [ "$_size" -gt "$MAX_LOG_BYTES" ] || return 0
+  mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null
+}
+
+# Mirror the state into the description shown by the Magisk app.
+set_description() {
+  [ "$UPDATE_DESCRIPTION" = "1" ] || return 0
+  _prop="$MODDIR/module.prop"
+  [ -f "$_prop" ] || return 0
+  _ver=$(sed -n 's/^version=//p' "$_prop" 2>/dev/null | head -n1)
+  _line="description=DriveDroid USB mounting works again! [${_ver:-?} · $1]"
+  sed -i "s|^description=.*|$_line|" "$_prop" 2>/dev/null
+}
+
+# ------------------------------------------------------------------- configfs
+
+GADGET=
+CFGDIR=
+ATTACHED=0
+OUR_LINK=
+SNAPSHOT_TAKEN=0
+ATTACH_TRIES=0
+
+discover_gadget() {
+  for _d in "$GADGET_ROOT"/*; do
+    [ -d "$_d/configs" ] || continue
+    GADGET=$_d
+    return 0
+  done
+  GADGET=
+  return 1
+}
+
+discover_cfg() {
+  [ -n "$GADGET" ] || return 1
+  for _d in "$GADGET/configs/b.1" "$GADGET/configs/c.1" "$GADGET"/configs/*; do
+    [ -d "$_d" ] || continue
+    CFGDIR=$_d
+    return 0
+  done
+  CFGDIR=
+  return 1
+}
+
+# Directory of the mass_storage function (mass_storage.0, mass_storage.usb0, ...).
+find_ms_func() {
+  [ -n "$GADGET" ] || return 1
+  for _d in "$GADGET"/functions/mass_storage.*; do
+    if [ -d "$_d" ]; then
+      printf '%s\n' "$_d"
+      return 0
     fi
-  elif [ "$chkapp" -eq "0" ] && [ "$mass_storage_active" -eq "1" ]; then
-    # remove mass_storage.0 function
-    rm "/config/usb_gadget/g1/configs/b.1/$(get_mass_storage_path)"
-    # it seems, that pixel 7 doesn't use sys.usb.config at all
-    if [ "$fn_type" = "f" ]; then
-      # reload of configfs to fix samsung android auto
-      setprop sys.usb.configfs 0
-	  sleep 0.5
-      setprop sys.usb.configfs 1
-      # load previous active function
-      chkfrstfn="$(cat /data/adb/.fixdd)"
-	  
-      ln -s /config/usb_gadget/g1/functions/"$chkfrstfn" /config/usb_gadget/g1/configs/b.1/f1
-      # Need more code cleanup & optimization here
-      ls /sys/class/udc/ | grep -Eo ".*\.dwc3" > /config/usb_gadget/g1/UDC
-	  setprop sys.usb.state mtp
-      if [ "$chkfrstfn" = "ffs.adb" ]; then
-        setprop sys.usb.config adb
-      elif [ "$chkfrstfn" = "ffs.mtp" ]; then
-        setprop sys.usb.config mtp
-	  elif [ "$chkfrstfn" = "mtp.gs0" ]; then
-        setprop sys.usb.config mtp		
+  done
+  return 1
+}
+
+# True when a path is a symlink (possibly dangling) or exists.
+link_exists() {
+  [ -L "$1" ] || [ -e "$1" ]
+}
+
+# Name of the config-dir link pointing at mass_storage, if one exists.
+find_ms_link() {
+  [ -n "$CFGDIR" ] && [ -d "$CFGDIR" ] || return 1
+  for _l in "$CFGDIR"/*; do
+    [ -L "$_l" ] || continue
+    _t=$(readlink "$_l" 2>/dev/null) || continue
+    case $_t in
+      *mass_storage*) printf '%s\n' "${_l##*/}"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# True when the configuration holds at least one non-mass_storage function,
+# i.e. the framework built something usable and we must not fight it.
+config_has_links() {
+  [ -n "$CFGDIR" ] && [ -d "$CFGDIR" ] || return 1
+  for _l in "$CFGDIR"/*; do
+    [ -L "$_l" ] || continue
+    _t=$(readlink "$_l" 2>/dev/null) || continue
+    case $_t in
+      *mass_storage*) continue ;;
+      *) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# Link prefix used by this device: "f" normally, "function" on some ROMs.
+link_prefix() {
+  _pre=
+  if [ -n "$CFGDIR" ] && [ -d "$CFGDIR" ]; then
+    for _l in "$CFGDIR"/*; do
+      [ -L "$_l" ] || continue
+      _n=${_l##*/}
+      case $_n in
+        *[0-9]*)
+          _pre=${_n%%[0-9]*}
+          break
+          ;;
+      esac
+    done
+  fi
+  [ -n "$_pre" ] || _pre=f
+  printf '%s\n' "$_pre"
+}
+
+next_link_name() {
+  _pre=$(link_prefix)
+  _max=0
+  for _l in "$CFGDIR"/*; do
+    [ -L "$_l" ] || continue
+    _n=${_l##*/}
+    _idx=${_n#"$_pre"}
+    case $_idx in '' | *[!0-9]*) continue ;; esac
+    [ "$_idx" -gt "$_max" ] && _max=$_idx
+  done
+  printf '%s%s\n' "$_pre" "$((_max + 1))"
+}
+
+udc_name() {
+  [ -n "$GADGET" ] || return 1
+  cat "$GADGET/UDC" 2>/dev/null
+}
+
+udc_controller() {
+  _ctl=$(snap_value CONTROLLER)
+  [ -n "$_ctl" ] || _ctl=$(getprop sys.usb.controller 2>/dev/null)
+  if [ -z "$_ctl" ]; then
+    for _u in "$UDC_CLASS"/*; do
+      [ -e "$_u" ] || continue
+      _ctl=${_u##*/}
+      break
+    done
+  fi
+  printf '%s\n' "$_ctl"
+}
+
+bind_udc() {
+  [ "$BIND_UDC" = "1" ] || return 0
+  [ -n "$(udc_name)" ] && return 0
+  _ctl=$(udc_controller)
+  if [ -z "$_ctl" ]; then
+    log 1 "no UDC controller found, gadget stays unbound"
+    return 1
+  fi
+  if echo "$_ctl" >"$GADGET/UDC" 2>/dev/null; then
+    log 1 "bound gadget to UDC $_ctl"
+    return 0
+  fi
+  log 1 "failed to bind UDC $_ctl"
+  return 1
+}
+
+# Re-enumerate the gadget so a newly linked function becomes visible to the host.
+# Existing links are left untouched.
+rebind_gadget() {
+  [ "$REBIND_ON_ATTACH" = "1" ] || return 0
+  _ctl=$(udc_name)
+  [ -n "$_ctl" ] || _ctl=$(udc_controller)
+  if [ -z "$_ctl" ]; then
+    log 1 "rebind skipped: unknown UDC controller"
+    return 1
+  fi
+  if ! echo "" >"$GADGET/UDC" 2>/dev/null; then
+    log 1 "rebind failed: cannot unbind UDC"
+    return 1
+  fi
+  sleep 1
+  if echo "$_ctl" >"$GADGET/UDC" 2>/dev/null; then
+    log 2 "gadget rebound to $_ctl"
+    return 0
+  fi
+  log 1 "rebind failed: cannot bind UDC $_ctl"
+  return 1
+}
+
+# ---------------------------------------------------------------- snapshotting
+# Captured once per attach session, replayed when the app goes away.
+
+snapshot() {
+  mkdir -p "$STATE_DIR" 2>/dev/null
+  {
+    printf 'GADGET=%s\n' "$GADGET"
+    printf 'CFGDIR=%s\n' "$CFGDIR"
+    printf 'UDC=%s\n' "$(udc_name)"
+    printf 'USB_CONFIG=%s\n' "$(getprop sys.usb.config 2>/dev/null)"
+    printf 'USB_STATE=%s\n' "$(getprop sys.usb.state 2>/dev/null)"
+    printf 'CONTROLLER=%s\n' "$(getprop sys.usb.controller 2>/dev/null)"
+  } >"$SNAP_FILE" 2>/dev/null
+
+  : >"$LINKS_FILE"
+  for _l in "$CFGDIR"/*; do
+    [ -L "$_l" ] || continue
+    _t=$(readlink "$_l" 2>/dev/null) || continue
+    case $_t in *mass_storage*) continue ;; esac
+    printf '%s\t%s\n' "${_l##*/}" "$_t" >>"$LINKS_FILE"
+  done
+  SNAPSHOT_TAKEN=1
+  log 2 "snapshot taken: $(wc -l <"$LINKS_FILE" 2>/dev/null | tr -d ' ') link(s)"
+}
+
+snap_value() {
+  [ -f "$SNAP_FILE" ] || return 1
+  sed -n "s/^$1=//p" "$SNAP_FILE" 2>/dev/null | head -n1
+}
+
+restore_links() {
+  [ -f "$LINKS_FILE" ] || return 1
+  _restored=0
+  while IFS='	' read -r _name _target; do
+    [ -n "$_name" ] || continue
+    [ -n "$_target" ] || continue
+    link_exists "$CFGDIR/$_name" && continue
+    if ln -s "$_target" "$CFGDIR/$_name" 2>/dev/null; then
+      log 1 "restored link $_name -> $_target"
+      _restored=$((_restored + 1))
+    else
+      log 1 "could not restore link $_name -> $_target"
+    fi
+  done <"$LINKS_FILE"
+  [ "$_restored" -gt 0 ]
+}
+
+# Force the framework to build a gadget when the configuration is completely empty.
+force_gadget_up() {
+  [ -n "$FALLBACK_CONFIG" ] || return 1
+  log 1 "requesting sys.usb.config=$FALLBACK_CONFIG to build the gadget"
+  setprop sys.usb.configfs 1 2>/dev/null
+  setprop sys.usb.config "$FALLBACK_CONFIG" 2>/dev/null
+  _i=0
+  while [ "$_i" -lt 20 ]; do
+    sleep 1
+    _i=$((_i + 1))
+    discover_gadget && discover_cfg && return 0
+  done
+  return 1
+}
+
+# --------------------------------------------------------------- attach/detach
+
+attach() {
+  discover_gadget || {
+    log 1 "attach skipped: no usb_gadget configfs present"
+    return 1
+  }
+  if ! discover_cfg; then
+    # No configuration directory yet: ask the framework to build one.
+    force_gadget_up
+    if ! discover_cfg; then
+      log 1 "attach skipped: no USB configuration available"
+      return 1
+    fi
+  fi
+
+  # Something (usually DriveDroid itself) already linked it: adopt that link.
+  _existing=$(find_ms_link) || _existing=
+  if [ -n "$_existing" ]; then
+    OUR_LINK=$_existing
+    ATTACHED=1
+    printf '%s\n' "$_existing" >"$OUR_LINK_FILE" 2>/dev/null
+    log 1 "mass_storage already linked as $_existing"
+    set_description "Active"
+    return 0
+  fi
+
+  # Snapshot the untouched configuration before adding anything to it. Only once
+  # per session, so a re-attach cannot overwrite the pristine state.
+  [ "$SNAPSHOT_TAKEN" = "1" ] || snapshot
+
+  _func=$(find_ms_func) || _func=
+  if [ -z "$_func" ]; then
+    _func="$GADGET/functions/mass_storage.0"
+    mkdir -p "$_func/lun.0" 2>/dev/null
+    if [ -d "$_func" ]; then
+      log 1 "created function $_func"
+    else
+      log 1 "attach failed: cannot create $_func"
+      return 1
+    fi
+  fi
+
+  _name=$(next_link_name)
+  if ! ln -s "$_func" "$CFGDIR/$_name" 2>/dev/null; then
+    log 1 "attach failed: ln -s $_func $CFGDIR/$_name"
+    # An empty configuration means init never built a usable gadget.
+    if ! config_has_links; then
+      force_gadget_up
+    fi
+    return 1
+  fi
+
+  OUR_LINK=$_name
+  ATTACHED=1
+  ATTACH_TRIES=0
+  printf '%s\n' "$_name" >"$OUR_LINK_FILE" 2>/dev/null
+  log 1 "attached $_name -> $_func"
+  set_description "Active"
+  rebind_gadget
+  bind_udc
+  return 0
+}
+
+detach() {
+  _removed=0
+
+  if [ -n "$OUR_LINK" ] && link_exists "$CFGDIR/$OUR_LINK"; then
+    rm -f "$CFGDIR/$OUR_LINK" 2>/dev/null && _removed=1
+  fi
+  _other=$(find_ms_link) || _other=
+  if [ -n "$_other" ]; then
+    rm -f "$CFGDIR/$_other" 2>/dev/null && _removed=1
+  fi
+
+  OUR_LINK=
+  ATTACHED=0
+  ATTACH_TRIES=0
+  rm -f "$OUR_LINK_FILE" 2>/dev/null
+
+  if [ "$AUTO_RESTORE" != "1" ]; then
+    [ "$_removed" = "1" ] && rebind_gadget
+    SNAPSHOT_TAKEN=0
+    log 1 "detached (AUTO_RESTORE=0)"
+    set_description "Idle"
+    return 0
+  fi
+
+  # The framework built a configuration of its own meanwhile: respect it.
+  if config_has_links; then
+    [ "$_removed" = "1" ] && rebind_gadget
+    SNAPSHOT_TAKEN=0
+    log 1 "detached, framework configuration left untouched"
+    set_description "Idle"
+    return 0
+  fi
+
+  # The configuration is empty: replay what was there before we started.
+  if restore_links; then
+    rebind_gadget
+    SNAPSHOT_TAKEN=0
+    log 1 "detached, previous USB configuration restored"
+    set_description "Idle"
+    return 0
+  fi
+
+  # Nothing to replay: ask init to rebuild the configuration we saw earlier.
+  _cfg=$(snap_value USB_CONFIG)
+  if [ -n "$_cfg" ] && [ "$_cfg" != "$(getprop sys.usb.config 2>/dev/null)" ]; then
+    log 1 "re-applying sys.usb.config=$_cfg"
+    setprop sys.usb.configfs 1 2>/dev/null
+    setprop sys.usb.config "$_cfg" 2>/dev/null
+  elif [ "$_removed" = "1" ]; then
+    rebind_gadget
+  fi
+
+  SNAPSHOT_TAKEN=0
+  log 1 "detached (removed $_removed link(s))"
+  set_description "Idle"
+  return 0
+}
+
+# ------------------------------------------------------------------- app check
+
+app_running() {
+  if command -v pgrep >/dev/null 2>&1; then
+    pgrep -f "$APP_PATTERN" >/dev/null 2>&1 && return 0
+    return 1
+  fi
+  pidof com.softwarebakery.drivedroid >/dev/null 2>&1 && return 0
+  return 1
+}
+
+# ------------------------------------------------------------------------ main
+
+mkdir -p "$STATE_DIR" 2>/dev/null
+rotate_log
+
+# Wait for boot, but never hang forever if the property never shows up.
+_waited=0
+while [ "$(getprop sys.boot_completed 2>/dev/null | tr -d '\r')" != "1" ]; do
+  sleep 1
+  _waited=$((_waited + 1))
+  if [ "$_waited" -ge 300 ]; then
+    log 1 "boot_completed still unset after 300s, continuing"
+    break
+  fi
+done
+# Let the gadget and the framework settle before touching anything.
+[ "$BOOT_SETTLE" -gt 0 ] 2>/dev/null && sleep "$BOOT_SETTLE"
+
+if discover_gadget && discover_cfg; then
+  log 1 "started: gadget=$GADGET cfg=$CFGDIR"
+else
+  log 1 "started without a configfs gadget, will keep retrying"
+fi
+
+# Recover the link name we used before the reboot so we can clean it up.
+[ -f "$OUR_LINK_FILE" ] && OUR_LINK=$(cat "$OUR_LINK_FILE" 2>/dev/null)
+
+tick=0
+while :; do
+  tick=$((tick + 1))
+
+  if [ -z "$CFGDIR" ] || [ ! -d "$CFGDIR" ]; then
+    discover_gadget && discover_cfg
+  fi
+
+  if app_running; then
+    if [ "$ATTACHED" = "1" ] && [ -n "$OUR_LINK" ] && link_exists "$CFGDIR/$OUR_LINK"; then
+      : # steady state: no forks, no writes
+    else
+      _ms=$(find_ms_link) || _ms=
+      if [ -n "$_ms" ]; then
+        OUR_LINK=$_ms
+        ATTACHED=1
+        printf '%s\n' "$_ms" >"$OUR_LINK_FILE" 2>/dev/null
+      else
+        ATTACH_TRIES=$((ATTACH_TRIES + 1))
+        if [ "$ATTACH_TRIES" -le 3 ] || [ $((ATTACH_TRIES % 60)) -eq 0 ]; then
+          attach
+        fi
+      fi
+    fi
+  else
+    if [ "$ATTACHED" = "1" ]; then
+      detach
+    elif [ -n "$OUR_LINK" ] && [ -n "$CFGDIR" ] && link_exists "$CFGDIR/$OUR_LINK"; then
+      # Our link survived a reboot while the app is not running: clean it up.
+      detach
+    elif [ -n "$CFGDIR" ] && [ $((tick % IDLE_SCAN_EVERY)) -eq 0 ]; then
+      # Cheap periodic scan: did anything else leave mass_storage linked?
+      _ms=$(find_ms_link) || _ms=
+      if [ -n "$_ms" ]; then
+        OUR_LINK=$_ms
+        detach
       fi
     fi
   fi
-  sleep 0.5
+
+  [ "$MAX_TICKS" -gt 0 ] 2>/dev/null && [ "$tick" -ge "$MAX_TICKS" ] && break
+  sleep "$POLL_INTERVAL"
 done

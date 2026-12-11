@@ -1,7 +1,7 @@
 id=fixdd
-name=DriveDroid fix for Android 11+
-version=v1.0
-versionCode=10
-settingsVersion=50
-author=Danil Vyazikov & Barsikus007
-description=DriveDroid USB mounting works again!
+name=DriveDroid Fix
+version=v1.1.0
+versionCode=110
+author=Danil Vyazikov & Barsikus007 & lopinnn56
+description=DriveDroid USB mass storage mounting works again on Android 10+.
+updateJson=https://raw.githubusercontent.com/lopinnn56/DriveDroid-fix-Magisk-module/main/update.json

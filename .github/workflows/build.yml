@@ -1,0 +1,168 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version override (e.g. v1.2.0), empty = read from module.prop'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  lint-and-test:
+    name: Lint & test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck zip
+
+      - name: shellcheck
+        run: |
+          shellcheck -s sh service.sh customize.sh uninstall.sh action.sh
+          shellcheck -s bash build.sh tests/run-tests.sh
+
+      - name: Offline test suite
+        run: bash tests/run-tests.sh
+
+      - name: Validate module.prop
+        run: |
+          set -e
+          for key in id name version versionCode author description; do
+            grep -q "^$key=" module.prop || { echo "module.prop: missing $key"; exit 1; }
+          done
+          echo "module.prop OK: $(grep '^version=' module.prop)"
+
+      - name: Validate zip layout expectations
+        run: |
+          set -e
+          test -f META-INF/com/google/android/update-binary
+          test -f META-INF/com/google/android/updater-script
+          head -n1 META-INF/com/google/android/updater-script | grep -q MAGISK
+
+  build:
+    name: Build module zip
+    needs: lint-and-test
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      zip_name: ${{ steps.meta.outputs.zip_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: meta
+        run: |
+          set -e
+          VERSION="${{ github.event.inputs.version }}"
+          if [ -z "$VERSION" ]; then
+            VERSION=$(sed -n 's/^version=//p' module.prop | head -n1)
+          fi
+          VERSION_CODE=$(sed -n 's/^versionCode=//p' module.prop | head -n1)
+          # A tag push always wins over the value stored in module.prop.
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME}"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "zip_name=DriveDroid-Fix-${VERSION}.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: |
+          chmod +x build.sh
+          ./build.sh "${{ steps.meta.outputs.version }}" "${{ steps.meta.outputs.version_code }}"
+
+      - name: Verify zip contents
+        run: |
+          set -e
+          ZIP="build/${{ steps.meta.outputs.zip_name }}"
+          test -f "$ZIP" || { echo "missing $ZIP"; exit 1; }
+          unzip -l "$ZIP"
+          # The payload must sit at the zip root for Magisk to find it.
+          unzip -Z1 "$ZIP" | grep -qx 'module.prop'
+          unzip -Z1 "$ZIP" | grep -qx 'customize.sh'
+          unzip -Z1 "$ZIP" | grep -qx 'service.sh'
+          unzip -Z1 "$ZIP" | grep -qx 'META-INF/com/google/android/update-binary'
+          # The test suite and CI config must not be shipped to users.
+          if unzip -Z1 "$ZIP" | grep -q '^tests/'; then
+            echo "tests/ leaked into the module zip"; exit 1
+          fi
+          if unzip -Z1 "$ZIP" | grep -q '^\.github/'; then
+            echo ".github/ leaked into the module zip"; exit 1
+          fi
+          # Scripts must stay executable inside the archive.
+          unzip -Z "$ZIP" 'service.sh' | grep -q '^-rwx'
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.zip_name }}
+          path: build/${{ steps.meta.outputs.zip_name }}
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.zip_name }}
+          path: dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="${GITHUB_REF_NAME}"
+          ZIP="dist/${{ needs.build.outputs.zip_name }}"
+          NOTES=$(sed -n "/^## \[${TAG#v}\]/,/^## \[/p" CHANGELOG.md 2>/dev/null | sed '$d' || true)
+          [ -n "$NOTES" ] || NOTES="DriveDroid Fix ${TAG}"
+          gh release create "$TAG" "$ZIP" \
+            --title "DriveDroid Fix ${TAG}" \
+            --notes "$NOTES"
+
+      - name: Update update.json
+        run: |
+          set -e
+          TAG="${GITHUB_REF_NAME}"
+          VERSION_CODE="${{ needs.build.outputs.version_code }}"
+          ZIP_NAME="${{ needs.build.outputs.zip_name }}"
+          REPO="${GITHUB_REPOSITORY}"
+          cat > update.json <<EOF
+          {
+            "version": "${TAG}",
+            "versionCode": ${VERSION_CODE},
+            "zipUrl": "https://github.com/${REPO}/releases/download/${TAG}/${ZIP_NAME}",
+            "changelog": "https://raw.githubusercontent.com/${REPO}/main/CHANGELOG.md"
+          }
+          EOF
+          cat update.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add update.json
+          if git diff --cached --quiet; then
+            echo "update.json already current"
+          else
+            git commit -m "chore: point update.json at ${TAG}"
+            git push origin main
+          fi
