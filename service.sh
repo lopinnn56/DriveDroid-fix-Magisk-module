@@ -58,6 +58,7 @@ APP_PATTERN=${APP_PATTERN:-softwarebakery.drivedroid}  # matched against the cmd
 LOG_LEVEL=${LOG_LEVEL:-1}              # 0 = errors, 1 = state changes, 2 = verbose
 AUTO_RESTORE=${AUTO_RESTORE:-1}        # restore the previous USB setup on app exit
 REBIND_ON_ATTACH=${REBIND_ON_ATTACH:-1} # rebind the UDC so the new function shows up
+USE_INIT_CONFIG=${USE_INIT_CONFIG:-1}   # prefer an init-provided mass_storage config
 BIND_UDC=${BIND_UDC:-1}                # bind the gadget to a UDC if it came up unbound
 FALLBACK_CONFIG=${FALLBACK_CONFIG-cdrom} # last-resort sys.usb.config ("" = off)
 UPDATE_DESCRIPTION=${UPDATE_DESCRIPTION:-1} # mirror state into the Magisk module list
@@ -329,6 +330,89 @@ force_gadget_up() {
   return 1
 }
 
+# ------------------------------------------------- init-provided USB configs
+#
+# Most Qualcomm-based devices ship an init rule for a configuration that already
+# contains mass_storage ("mass_storage" or "mass_storage,adb"). Asking init for
+# that configuration is far more reliable than linking the function by hand:
+# init owns the gadget, and it drops any link it did not create itself as soon as
+# it rebuilds the configuration (observed on vivo/Qualcomm Android 16, where a
+# hand-made link survives < 1 s).
+#
+# Manual linking is therefore only the fallback for devices without such a rule.
+
+# List the sys.usb.config values that init knows about and that include
+# mass_storage, most useful first. Reads the vendor init scripts read-only.
+list_init_ms_configs() {
+  _found=
+  # VENDOR_RC_GLOB lets the test suite point this at a fake vendor tree.
+  for _rc in ${VENDOR_RC_GLOB:-/vendor/etc/init/hw/*.rc /vendor/etc/init/*.rc /system/etc/init/*.rc}; do
+    [ -f "$_rc" ] || continue
+    while IFS= read -r _v; do
+      case $_v in
+        *mass_storage*) ;;
+        *) continue ;;
+      esac
+      case " $_found " in
+        *" $_v "*) continue ;;
+      esac
+      _found="$_found $_v"
+    done <<EOF
+$(sed -n 's/.*on property:sys\.usb\.config=\([a-z_,]*\).*/\1/p' "$_rc" 2>/dev/null)
+EOF
+  done
+
+  # Prefer the combined config: it keeps ADB (and therefore our own shell) alive.
+  for _v in $_found; do
+    case $_v in mass_storage,adb) printf '%s\n' "$_v"; return 0 ;; esac
+  done
+  for _v in $_found; do
+    case $_v in mass_storage) printf '%s\n' "$_v"; return 0 ;; esac
+  done
+  for _v in $_found; do
+    printf '%s\n' "$_v"
+    return 0
+  done
+  return 1
+}
+
+# Switch to an init-provided configuration that includes mass_storage.
+# Returns 0 when the function ends up linked.
+apply_init_config() {
+  _cfg=$1
+  [ -n "$_cfg" ] || return 1
+  log 1 "asking init for sys.usb.config=$_cfg"
+  setprop sys.usb.configfs 1 2>/dev/null
+  setprop sys.usb.config "$_cfg" 2>/dev/null
+
+  _i=0
+  while [ "$_i" -lt 10 ]; do
+    sleep 1
+    _i=$((_i + 1))
+    discover_gadget && discover_cfg
+    _ms=$(find_ms_link) || _ms=
+    if [ -n "$_ms" ]; then
+      log 1 "init linked mass_storage as $_ms"
+      return 0
+    fi
+  done
+  log 1 "init did not link mass_storage for $_cfg"
+  return 1
+}
+
+# The sys.usb.config to return to when DriveDroid goes away: whatever was active
+# before, minus mass_storage.
+restore_config() {
+  _orig=$(snap_value USB_CONFIG)
+  [ -n "$_orig" ] || return 1
+  case $_orig in
+    *mass_storage*) return 1 ;;
+  esac
+  log 1 "restoring sys.usb.config=$_orig"
+  setprop sys.usb.config "$_orig" 2>/dev/null
+  return 0
+}
+
 # --------------------------------------------------------------- attach/detach
 
 attach() {
@@ -360,6 +444,25 @@ attach() {
   # per session, so a re-attach cannot overwrite the pristine state.
   [ "$SNAPSHOT_TAKEN" = "1" ] || snapshot
 
+  # Preferred path: let init build a configuration that already contains
+  # mass_storage. init owns the gadget and reclaims links it did not create, so a
+  # hand-made symlink is not durable on such devices.
+  if [ "$USE_INIT_CONFIG" = "1" ]; then
+    _initcfg=$(list_init_ms_configs) || _initcfg=
+    if [ -n "$_initcfg" ] && apply_init_config "$_initcfg"; then
+      _ms=$(find_ms_link) || _ms=
+      OUR_LINK=$_ms
+      ATTACHED=1
+      ATTACH_TRIES=0
+      printf '%s\n' "$_ms" >"$OUR_LINK_FILE" 2>/dev/null
+      log 1 "attached via init config ($_initcfg) as $_ms"
+      set_description "Active"
+      return 0
+    fi
+    log 1 "init path unavailable, falling back to a manual link"
+  fi
+
+  # Fallback: link the function ourselves (devices without a matching init rule).
   _func=$(find_ms_func) || _func=
   if [ -z "$_func" ]; then
     _func="$GADGET/functions/mass_storage.0"
@@ -372,13 +475,15 @@ attach() {
     fi
   fi
 
+  # A link can only be created while the gadget is unbound.
+  _ctl=$(udc_name)
+  [ -n "$_ctl" ] || _ctl=$(udc_controller)
+  [ -n "$_ctl" ] && echo "" >"$GADGET/UDC" 2>/dev/null
+
   _name=$(next_link_name)
   if ! ln -s "$_func" "$CFGDIR/$_name" 2>/dev/null; then
     log 1 "attach failed: ln -s $_func $CFGDIR/$_name"
-    # An empty configuration means init never built a usable gadget.
-    if ! config_has_links; then
-      force_gadget_up
-    fi
+    [ -n "$_ctl" ] && echo "$_ctl" >"$GADGET/UDC" 2>/dev/null
     return 1
   fi
 
@@ -386,9 +491,9 @@ attach() {
   ATTACHED=1
   ATTACH_TRIES=0
   printf '%s\n' "$_name" >"$OUR_LINK_FILE" 2>/dev/null
-  log 1 "attached $_name -> $_func"
+  log 1 "attached $_name -> $_func (manual link)"
   set_description "Active"
-  rebind_gadget
+  [ -n "$_ctl" ] && echo "$_ctl" >"$GADGET/UDC" 2>/dev/null
   bind_udc
   return 0
 }
@@ -415,6 +520,27 @@ detach() {
     log 1 "detached (AUTO_RESTORE=0)"
     set_description "Idle"
     return 0
+  fi
+
+  # Preferred: ask init to rebuild the configuration that was active before.
+  # This is what makes MTP/ADB come back on devices where init owns the gadget.
+  if restore_config; then
+    _i=0
+    while [ "$_i" -lt 5 ]; do
+      sleep 1
+      _i=$((_i + 1))
+      discover_gadget && discover_cfg
+      _ms=$(find_ms_link) || _ms=
+      [ -z "$_ms" ] && break
+    done
+    _ms=$(find_ms_link) || _ms=
+    if [ -z "$_ms" ]; then
+      SNAPSHOT_TAKEN=0
+      log 1 "detached, USB configuration restored"
+      set_description "Idle"
+      return 0
+    fi
+    log 1 "mass_storage still linked after restore, cleaning up manually"
   fi
 
   # The framework built a configuration of its own meanwhile: respect it.

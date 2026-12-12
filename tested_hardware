@@ -15,3 +15,7 @@ Samsung Galaxy S9 (Android 13)
 Google Pixel 4a (Android 13 - In charging mode menu you also must switch to Data Transfer AFTER mounting image)
 Samsung SM-A032F
 Alcatel AXEL
+
+## 本机实测记录
+
+Xiaomi SM-A032F 类机型（g1 + f 前缀 + mass_storage.0/.1 并存 + UDC a600000.dwc3）：脚本路径假设已核对。

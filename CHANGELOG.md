@@ -3,6 +3,32 @@
 All notable changes to this module are documented here.
 The format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.1.2] — 2026-12-12
+
+### Fixed
+
+- **Mounting did not work at all on devices where init owns the USB gadget.**
+  On vivo/Qualcomm Android 16 (`a600000.dwc3`) a hand-made `mass_storage`
+  symlink is accepted by `ln` but silently dropped by init within a second of
+  the gadget being rebound, so the host never saw the image. The service now
+  asks init for a configuration that already contains mass_storage
+  (`mass_storage,adb` preferred, then `mass_storage`), which init rebuilds
+  reliably and which keeps ADB alive. Manual linking remains as a fallback for
+  devices without such an init rule.
+- Restoring on app exit now re-applies the previous `sys.usb.config` value
+  instead of only relinking functions, so MTP/ADB come back on those devices.
+- The init-provided configuration is discovered by reading the vendor init
+  scripts, with the combined config preferred over `mass_storage` alone.
+
+### Added
+
+- `USE_INIT_CONFIG` option (default `1`) to disable the init path and force the
+  manual-link fallback.
+- `VENDOR_RC_GLOB` override so the test suite can run against a fake vendor tree.
+- Two regression tests for the init path, and a more faithful `setprop` stub
+  (real init does nothing when the property value does not change).
+- 31 assertions total.
+
 ## [1.1.1] — 2026-12-12
 
 ### Fixed
