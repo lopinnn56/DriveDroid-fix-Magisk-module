@@ -64,9 +64,28 @@ case "\$1" in
 esac
 EOF
 
+  # Emulates init: switching to an init-known config rebuilds the gadget links,
+  # dropping anything init did not create (this is the vivo/Qualcomm behaviour).
+  # Like real init, nothing happens when the value does not actually change.
   cat >"$T/bin/setprop" <<EOF
 #!/bin/sh
+_old=\$(sed -n "s/^\$1=//p" "$T/props" 2>/dev/null | tail -n1)
 echo "\$1=\$2" >>"$T/props"
+if [ "\$1" = "sys.usb.config" ] && [ "\$_old" != "\$2" ]; then
+  C="$T/gadget/g1/configs/b.1"
+  G="$T/gadget/g1"
+  case "\$2" in
+    mass_storage,adb)
+      rm -f "\$C"/f1 "\$C"/f2 2>/dev/null
+      ln -s "\$G/functions/ffs.adb" "\$C/f1" 2>/dev/null
+      ln -s "\$G/functions/mass_storage.0" "\$C/f2" 2>/dev/null
+      ;;
+    mtp,adb|adb)
+      rm -f "\$C"/f1 "\$C"/f2 2>/dev/null
+      ln -s "\$G/functions/ffs.mtp" "\$C/f1" 2>/dev/null
+      ;;
+  esac
+fi
 EOF
 
   # pgrep -f PATTERN: succeeds when the pattern is present in the fake proc table.
@@ -88,6 +107,19 @@ exit 0
 EOF
 
   chmod +x "$T/bin/"*
+
+  # Fake vendor init scripts, so list_init_ms_configs() has something to read.
+  mkdir -p "$T/vendor/etc/init/hw"
+  cat >"$T/vendor/etc/init/hw/init.test.usb.rc" <<'RCEOF'
+on property:sys.usb.config=mass_storage && property:sys.usb.configfs=1
+    write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration "msc"
+
+on property:sys.usb.config=mass_storage,adb && property:sys.usb.configfs=1
+    symlink /config/usb_gadget/g1/functions/mass_storage.0 /config/usb_gadget/g1/configs/b.1/f2
+
+on property:sys.usb.config=mtp,adb && property:sys.usb.configfs=1
+    symlink /config/usb_gadget/g1/functions/ffs.mtp /config/usb_gadget/g1/configs/b.1/f1
+RCEOF
 
   echo "sys.usb.config=mtp,adb" >>"$T/props"
   echo "sys.usb.state=mtp,adb" >>"$T/props"
@@ -255,6 +287,31 @@ test_relative_symlink_restored() {
     "../../functions/ffs.mtp" "$(readlink "$T/gadget/g1/configs/b.1/f1")"
 }
 
+
+test_init_config_preferred() {
+  new_sandbox
+  # Point the script at the fake vendor init scripts.
+  app_on
+  run_service VENDOR_RC_GLOB="$T/vendor/etc/init/hw/*.rc"
+  assert_eq "init-path: mass_storage linked by init config" \
+    "$T/gadget/g1/functions/mass_storage.0" "$(readlink "$T/gadget/g1/configs/b.1/f2" 2>/dev/null)"
+  assert_eq "init-path: adb kept alongside" \
+    "$T/gadget/g1/functions/ffs.adb" "$(readlink "$T/gadget/g1/configs/b.1/f1" 2>/dev/null)"
+  assert_log "init-path: logged" "attached via init config"
+}
+
+test_init_config_restores_on_exit() {
+  new_sandbox
+  app_on
+  run_service VENDOR_RC_GLOB="$T/vendor/etc/init/hw/*.rc"
+  app_off
+  MAX_TICKS=3 run_service VENDOR_RC_GLOB="$T/vendor/etc/init/hw/*.rc"
+  assert_eq "init-restore: mass_storage unlinked" "" \
+    "$(readlink "$T/gadget/g1/configs/b.1/f2" 2>/dev/null)"
+  assert_eq "init-restore: previous config reapplied" "mtp,adb" \
+    "$(sed -n 's/^sys.usb.config=//p' "$T/props" | tail -n1)"
+}
+
 test_log_rotation() {
   new_sandbox
   app_off
@@ -291,6 +348,8 @@ main() {
     test_empty_config_rebuilt \
     test_multiple_mass_storage_functions \
     test_relative_symlink_restored \
+    test_init_config_preferred \
+    test_init_config_restores_on_exit \
     test_no_gadget_is_survivable \
     test_auto_restore_off \
     test_log_rotation \

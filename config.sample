@@ -27,6 +27,11 @@
 # Bind the gadget to a UDC controller when it comes up unbound.
 #BIND_UDC=1
 
+# Ask init for a USB configuration that already contains mass_storage
+# ("mass_storage,adb" preferred). This is the reliable path on devices where init
+# owns the gadget; set to 0 to force the manual-symlink fallback.
+#USE_INIT_CONFIG=1
+
 # Last-resort sys.usb.config used to rebuild the gadget when the config
 # directory is empty. Set to "" to disable the fallback entirely.
 #FALLBACK_CONFIG=cdrom

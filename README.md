@@ -29,7 +29,7 @@ Android 10 之后系统默认只构建 MTP / ADB 功能，`mass_storage` 不在�
 | 问题 | 原版 | 现在 |
 | --- | --- | --- |
 | 路径写死 | `/config/usb_gadget/g1/configs/b.1/f1` | 运行时发现 gadget 目录、配置目录、链接前缀 |
-| 恢复逻辑 | 删掉所有 `f*`，再硬编码重建 `f1 -> ffs.mtp` | 先快照，退出时按快照还原；系统自己重建过配置就不插手 |
+| 恢复逻辑 | 删掉所有 `f*`，再硬编码重建 `f1 -> ffs.mtp` | 退出时把原来的 `sys.usb.config` 重新设回去，MTP/ADB 自动回来 |
 | 三星等机型 | `mass_storage.0` 不适用 | 自动识别 `mass_storage.usb0` 等命名 |
 | 功能号 | 固定 `f1` | 自动取下一个可用编号，不覆盖已有功能 |
 | 多函数 | 未考虑 | 同时存在 `mass_storage.0/.1` 时固定选 `.0` |
