@@ -3,6 +3,21 @@
 All notable changes to this module are documented here.
 The format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.1.1] — 2026-12-12
+
+### Fixed
+
+- When the device exposes several mass_storage functions (e.g. both
+  `mass_storage.0` and `mass_storage.1`), the choice is now deterministic:
+  `.0` wins, then `.usb0`. Previously the result depended on directory order.
+- Relative symlink targets (the form actually used by Android, e.g.
+  `../../../../usb_gadget/g1/functions/ffs.adb`) are preserved verbatim when the
+  previous configuration is restored.
+
+### Added
+
+- Two regression tests covering the cases above (26 assertions total).
+
 ## [1.1.0] — 2026-12-12
 
 Complete rewrite of the service logic. The module behaves the same way from the

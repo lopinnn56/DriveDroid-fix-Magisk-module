@@ -125,15 +125,24 @@ discover_cfg() {
 }
 
 # Directory of the mass_storage function (mass_storage.0, mass_storage.usb0, ...).
+# Several devices expose more than one (e.g. mass_storage.0 and .1); prefer .0,
+# then the lowest numeric suffix, so the choice is stable across boots.
 find_ms_func() {
   [ -n "$GADGET" ] || return 1
+  _best=
   for _d in "$GADGET"/functions/mass_storage.*; do
-    if [ -d "$_d" ]; then
-      printf '%s\n' "$_d"
-      return 0
+    [ -d "$_d" ] || continue
+    if [ -z "$_best" ]; then
+      _best=$_d
+      continue
     fi
+    case ${_d##*/} in
+      mass_storage.0) _best=$_d ;;
+      mass_storage.usb0) [ "$_best" = "$GADGET/functions/mass_storage.0" ] || _best=$_d ;;
+    esac
   done
-  return 1
+  [ -n "$_best" ] || return 1
+  printf '%s\n' "$_best"
 }
 
 # True when a path is a symlink (possibly dangling) or exists.

@@ -32,6 +32,8 @@ Android 10 之后系统默认只构建 MTP / ADB 功能，`mass_storage` 不在�
 | 恢复逻辑 | 删掉所有 `f*`，再硬编码重建 `f1 -> ffs.mtp` | 先快照，退出时按快照还原；系统自己重建过配置就不插手 |
 | 三星等机型 | `mass_storage.0` 不适用 | 自动识别 `mass_storage.usb0` 等命名 |
 | 功能号 | 固定 `f1` | 自动取下一个可用编号，不覆盖已有功能 |
+| 多函数 | 未考虑 | 同时存在 `mass_storage.0/.1` 时固定选 `.0` |
+
 | 失败排查 | 静默失败 | 日志写到 `/data/adb/fixdd/fixdd.log`，可调级别 |
 | 资源占用 | 每 0.5 秒 fork 4 个子进程 | 稳态零 fork，仅按间隔读一次进程表 |
 | 开机等待 | `boot_completed` 死等 | 最多等 300 秒后继续 |
@@ -111,7 +113,7 @@ adb shell su -c 'sh /data/adb/modules/fixdd/action.sh'
 bash tests/run-tests.sh # 离线跑逻辑测试，不需要手机
 ```
 
-`tests/run-tests.sh` 用假的 configfs 目录树、桩掉的 `getprop`/`pgrep`/`sleep` 跑真实脚本，覆盖挂载、还原、命名前缀、三星函数名、重启残留、空配置重建、日志轮转等场景。
+`tests/run-tests.sh` 用假的 configfs 目录树、桩掉的 `getprop`/`pgrep`/`sleep` 跑真实脚本，覆盖挂载、还原、命名前缀、三星函数名、多 mass_storage 函数优选、相对符号链接、重启残留、空配置重建、日志轮转等场景。
 
 ## 已验证机型
 

@@ -231,6 +231,30 @@ test_auto_restore_off() {
   assert_log "no-restore: logged" "AUTO_RESTORE=0"
 }
 
+test_multiple_mass_storage_functions() {
+  new_sandbox
+  # Real devices (e.g. SM-A032F) expose several: the choice must be stable.
+  mkdir -p "$T/gadget/g1/functions/mass_storage.0/lun.0" \
+           "$T/gadget/g1/functions/mass_storage.1/lun.0"
+  app_on
+  run_service
+  assert_eq "multi: mass_storage.0 preferred" \
+    "$T/gadget/g1/functions/mass_storage.0" "$(readlink "$T/gadget/g1/configs/b.1/f2")"
+}
+
+test_relative_symlink_restored() {
+  new_sandbox
+  # Real devices use relative targets like ../../../../usb_gadget/g1/functions/...
+  rm -f "$T/gadget/g1/configs/b.1/f1"
+  ln -s ../../functions/ffs.mtp "$T/gadget/g1/configs/b.1/f1"
+  app_on
+  run_service
+  app_off
+  MAX_TICKS=3 run_service
+  assert_eq "relative: original target preserved" \
+    "../../functions/ffs.mtp" "$(readlink "$T/gadget/g1/configs/b.1/f1")"
+}
+
 test_log_rotation() {
   new_sandbox
   app_off
@@ -265,6 +289,8 @@ main() {
     test_samsung_mass_storage_name \
     test_stale_link_cleaned_after_reboot \
     test_empty_config_rebuilt \
+    test_multiple_mass_storage_functions \
+    test_relative_symlink_restored \
     test_no_gadget_is_survivable \
     test_auto_restore_off \
     test_log_rotation \
